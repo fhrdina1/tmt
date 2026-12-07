@@ -1451,6 +1451,14 @@ class Step(
             )
             self._phases.append(reboot_plugin)
 
+        for try_menu_plugin in TryMenu.plugins(step=self):
+            self.debug(
+                f"Insert a try menu plugin into the '{self}' step "
+                f"with order '{try_menu_plugin.order}'.",
+                level=2,
+            )
+            self._phases.append(try_menu_plugin)
+
     @overload
     def phases(self, classes: None = None) -> list[Phase]:
         pass
@@ -3355,6 +3363,112 @@ class Login(Action):
 
         if self._enabled_by_results(results):
             self._login(cwd, environment)
+
+
+class TryMenu(Action):
+    """
+    Open the interactive ``tmt try`` menu
+    """
+
+    # TODO: remove when Step becomes Generic (#1372)
+    # Change typing of inherited attr
+    parent: Step
+
+    # True if the interactive menu enabled
+    _enabled: bool = False
+
+    # True while the menu is being shown, prevents re-entering it when
+    # a menu action re-runs the step which hosts the menu
+    _running: bool = False
+
+    def __init__(self, *, step: Step, order: int, logger: tmt.log.Logger) -> None:
+        """
+        Initialize relations, store the menu order
+        """
+
+        super().__init__(logger=logger, parent=step, name='try', order=order)
+
+    @classmethod
+    def command(
+        cls,
+        method_class: Optional[Method] = None,
+        usage: Optional[str] = None,
+    ) -> click.Command:
+        """
+        Create the try command
+        """
+
+        @click.command(name='try')
+        @click.pass_context
+        @option(
+            '-s',
+            '--step',
+            metavar='STEP[:PHASE]',
+            multiple=True,
+            help='Open the interactive menu during given phase of selected step(s).',
+        )
+        def try_menu(context: 'tmt.cli.Context', **kwargs: Any) -> None:
+            """
+            Open the interactive menu of tmt try.
+            """
+
+            TryMenu.store_cli_invocation(context)
+            TryMenu._enabled = True
+
+        return try_menu
+
+    @classmethod
+    def plugins(cls, step: Step) -> list['TryMenu']:
+        """
+        Return list of menu instances for given step
+        """
+
+        if not cls._enabled:
+            return []
+        return [
+            cls(logger=step._logger.descend(), step=step, order=phase)
+            for phase in cls.phases(step)
+        ]
+
+    def go(self, force: bool = False) -> None:
+        """
+        Open the interactive menu
+        """
+
+        assert isinstance(self.parent, Step)
+        assert self.parent.plan is not None
+        run = self.parent.plan.my_run
+        if run is None:
+            return
+
+        # Do not re-enter the menu when a menu action re-runs the step
+        # which hosts it
+        if TryMenu._running:
+            return
+
+        # Open the menu only once, after the last plan has been processed
+        if run.plan_queue:
+            self.debug(
+                f"Not opening the menu, {len(run.plan_queue)} plan(s) still queued.",
+                level=2,
+            )
+            return
+
+        # Avoid circular imports
+        from tmt.trying import Try, TrySession
+
+        TryMenu._running = True
+
+        try:
+            Try.run_menu(
+                run=run,
+                logger=self._logger,
+                session=TrySession.for_run(),
+                cleanup_on_quit=False,
+            )
+
+        finally:
+            TryMenu._running = False
 
 
 @container

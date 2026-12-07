@@ -419,6 +419,7 @@ class Try(tmt.utils.Common):
         tree: tmt.Tree,
         logger: tmt.log.Logger,
         default_verbosity: Optional[tmt.log.VerbosityLevel] = 3,
+        cleanup_on_quit: bool = True,
         **kwargs: Any,
     ) -> None:
         """
@@ -433,6 +434,10 @@ class Try(tmt.utils.Common):
         self._previous_test_dir: Optional[Path] = None
         self.image_and_how = self.opt("image_and_how")
         self.cli_options = ["epel", "fips", "install"]
+
+        # When the menu runs as part of the run pipeline, cleaning up
+        # here would break the steps which are yet to be executed
+        self.cleanup_on_quit = cleanup_on_quit
 
         # Use the default verbosity level unless user explicitly
         # requested a different level on the command line
@@ -737,8 +742,9 @@ class Try(tmt.utils.Common):
         Clean up the run and quit the session
         """
 
-        # Clean up the run unless already done
-        if plan.cleanup.status() != "done":
+        # Clean up the run unless already done. When the menu is part
+        # of the run pipeline, the cleanup is left to the pipeline.
+        if self.cleanup_on_quit and plan.cleanup.status() != "done":
             plan.cleanup.go()
 
         # Mention the run id and say good bye
@@ -1018,6 +1024,7 @@ class Try(tmt.utils.Common):
         run: 'tmt.base.run.Run',
         logger: tmt.log.Logger,
         session: Optional[TrySession] = None,
+        cleanup_on_quit: bool = True,
     ) -> None:
         """
         Open the interactive menu for an already prepared run
@@ -1025,6 +1032,10 @@ class Try(tmt.utils.Common):
         Used by ``tmt run --try`` and ``tmt try``: plans, workdir and
         step options have been already prepared by the run, only the
         menu is started.
+
+        :param cleanup_on_quit: when set, the guests are cleaned up
+            when the menu is left. When the menu runs as part of the
+            run pipeline, the cleanup is left to the pipeline.
         """
 
         if session is None:
@@ -1041,6 +1052,7 @@ class Try(tmt.utils.Common):
                 if session.default_verbosity is not None
                 else run.verbosity_level
             ),
+            cleanup_on_quit=cleanup_on_quit,
             cli_invocation=tmt.cli.CliInvocation.from_options(
                 {
                     'test': list(session.test_names or []),

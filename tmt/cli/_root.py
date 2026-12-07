@@ -419,6 +419,7 @@ run.add_command(tmt.steps.report.ReportPlugin.command())
 run.add_command(tmt.steps.cleanup.CleanupPlugin.command())
 run.add_command(tmt.steps.Login.command())
 run.add_command(tmt.steps.Reboot.command())
+run.add_command(tmt.steps.TryMenu.command())
 
 
 @run.command(name='plans')
