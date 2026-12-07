@@ -171,6 +171,28 @@ rlJournalStart
         rlRun "../../../lcd.exp"
     rlPhaseEnd
 
+    rlPhaseStartTest "Run --try"
+        rlRun -s "TMT_CONFIG_DIR=$tmp ./run-try.exp $tmp/run-try" 0 "Run with the interactive menu"
+        rlAssertGrep "What do we do next?" $rlRun_LOG
+        rlAssertGrep "successfully finished. Bye for now!" $rlRun_LOG
+        rlAssertExists "$tmp/run-try/recipe.yaml"
+    rlPhaseEnd
+
+    rlPhaseStartTest "Run --try --rm"
+        rlRun -s "TMT_CONFIG_DIR=$tmp ./run-try-rm.exp $tmp/run-try-rm" 0 "Run with --rm"
+        rlAssertNotExists "$tmp/run-try-rm"
+    rlPhaseEnd
+
+    rlPhaseStartTest "Run --try result exit code"
+        rlRun -s "TMT_CONFIG_DIR=$tmp ./run-try-execute.exp $tmp/run-try-execute" 1
+        rlAssertGrep "total: 1 test failed" $rlRun_LOG
+    rlPhaseEnd
+
+    rlPhaseStartTest "Try keeps zero exit code"
+        rlRun -s "TMT_CONFIG_DIR=$tmp ./try-execute.exp" 0
+        rlAssertGrep "fail /tests/base/bad" $rlRun_LOG
+    rlPhaseEnd
+
     rlPhaseStartCleanup
         rlRun "popd"
         rlRun "rm -f config/last-run"

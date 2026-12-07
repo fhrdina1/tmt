@@ -1,0 +1,11 @@
+#!/usr/bin/expect -f
+# `tmt run --try` with the workdir removed when finished
+
+set timeout 180
+set id [lindex $argv 0]
+spawn tmt run --try --rm -i $id plans -n /plans/basic
+expect "What do we do next?"
+send -- "q\r"
+expect eof
+lassign [wait] pid spawnid os_error exit_code
+exit $exit_code

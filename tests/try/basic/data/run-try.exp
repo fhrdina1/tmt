@@ -1,0 +1,11 @@
+#!/usr/bin/expect -f
+# Interactive menu of `tmt run --try`
+
+set timeout 180
+set id [lindex $argv 0]
+spawn tmt run --try -i $id plans -n /plans/basic
+expect "What do we do next?"
+send -- "q\r"
+expect eof
+lassign [wait] pid spawnid os_error exit_code
+exit $exit_code

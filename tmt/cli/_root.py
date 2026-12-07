@@ -312,6 +312,17 @@ def main(
     help='Output the logfile as it grows.',
 )
 @option(
+    '--try',
+    'try_',
+    is_flag=True,
+    help="""
+         Prepare the run as usual and open the interactive tmt try
+         menu instead of executing the steps. Cannot be combined with
+         --follow. Results and the result-based exit code are reported
+         only when tests have been executed.
+         """,
+)
+@option(
     '-a',
     '--all',
     help='Run all steps, customize some.',

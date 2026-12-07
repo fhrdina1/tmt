@@ -1,7 +1,16 @@
 description: |
-    The ``tmt try`` command now accepts options of individual steps, given
-    on the command line after the image. They are applied to the plan in
-    the same way as when running ``tmt run``:
+    The interactive menu of ``tmt try`` is now available for
+    ``tmt run`` as well, under the new ``--try`` option. The run is
+    prepared in the usual way, and the menu is opened instead of
+    executing the plans. The ``--try`` option cannot be combined with
+    ``--follow``. The overall results and the result-based exit code
+    are reported only when tests have been really executed.
+
+    The ``tmt try`` command is now implemented as a thin wrapper on
+    top of ``tmt run``, keeping its zero exit code. It still accepts
+    options of individual steps, given on the command line after the
+    image. They are applied to the plan in the same way as when
+    running ``tmt run``:
 
     tmt try fedora@minute provision --flavor u1.large
     tmt try fedora@local prepare --insert --how install --package tree

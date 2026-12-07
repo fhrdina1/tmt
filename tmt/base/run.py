@@ -54,6 +54,7 @@ from tmt.utils.feeling_safe import log_feeling_safe
 if TYPE_CHECKING:
     import tmt.cli
     import tmt.steps.provision.local
+    import tmt.trying
     from tmt.base.plan import Plan
 
 # How many already existing lines should tmt run --follow show
@@ -148,6 +149,10 @@ class Run(HasRunWorkdir, HasUserAnchorPath, HasEnvironment, tmt.utils.Common):
         self.recipe = None
         if recipe_path is not None:
             self.recipe = self.recipe_manager.load(self, recipe_path)
+
+        #: Extra state needed by the interactive menu, set by `tmt try`
+        #: and by `tmt run --try`.
+        self.try_session: Optional[tmt.trying.TrySession] = None
 
     @property
     def run_workdir(self) -> Path:
@@ -537,6 +542,17 @@ class Run(HasRunWorkdir, HasUserAnchorPath, HasEnvironment, tmt.utils.Common):
             )
         return self._plans
 
+    def select_plans(self, plans: Sequence["Plan"]) -> None:
+        """
+        Override plans selected for this run
+
+        Used by ``tmt try`` to apply its own default plan selection.
+        """
+
+        self._plans = list(plans)
+        # Drop a possibly cached value of the `plans` property
+        self.__dict__.pop('plans', None)  # pyright: ignore[reportAttributeAccessIssue]
+
     @functools.cached_property
     def plan_queue(self) -> Sequence["Plan"]:
         """
@@ -569,9 +585,20 @@ class Run(HasRunWorkdir, HasUserAnchorPath, HasEnvironment, tmt.utils.Common):
         plan_queue.extend(others)
         plans.extend(others)
 
-    def finish(self) -> None:
+    def finish(
+        self,
+        *,
+        exit_code: bool = True,
+        summary: bool = True,
+        executed: Optional[bool] = None,
+    ) -> None:
         """
         Check overall results, return appropriate exit code
+
+        :param exit_code: if set, return the result-based exit code.
+        :param summary: if set, show the overall results summary.
+        :param executed: when set, it tells whether tests were really
+            executed, regardless of the step being enabled.
         """
         # Save recipe
         if not self.is_dry_run:
@@ -580,11 +607,11 @@ class Run(HasRunWorkdir, HasUserAnchorPath, HasEnvironment, tmt.utils.Common):
         # We get interesting results only if execute or prepare step is enabled
         execute = self.plans[0].execute
         report = self.plans[0].report
-        interesting_results = execute.enabled or report.enabled
+        interesting_results = execute.enabled or report.enabled or bool(executed)
 
         # Gather all results and give an overall summary
         results = [result for plan in self.plans for result in plan.execute.results()]
-        if interesting_results:
+        if interesting_results and summary:
             self.info('')
             self.info('total', Result.summary(results), color='cyan')
 
@@ -592,9 +619,9 @@ class Run(HasRunWorkdir, HasUserAnchorPath, HasEnvironment, tmt.utils.Common):
         if self.remove and self.plans[0].cleanup.enabled:
             self._workdir_cleanup(self.run_workdir)
 
-        # Skip handling of the exit codes in dry mode and
-        # when there are no interesting results available
-        if self.is_dry_run or not interesting_results:
+        # Skip handling of the exit codes in dry mode, when there are
+        # no interesting results available, or when disabled
+        if self.is_dry_run or not interesting_results or not exit_code:
             return
 
         # Return 0 if test execution has been intentionally skipped
@@ -602,7 +629,9 @@ class Run(HasRunWorkdir, HasUserAnchorPath, HasEnvironment, tmt.utils.Common):
             raise SystemExit(0)
 
         # Return appropriate exit code based on the total stats
-        raise SystemExit(tmt.result.results_to_exit_code(results, bool(execute.enabled)))
+        raise SystemExit(
+            tmt.result.results_to_exit_code(results, bool(execute.enabled) or bool(executed))
+        )
 
     def follow(self) -> None:
         """
@@ -661,19 +690,6 @@ class Run(HasRunWorkdir, HasUserAnchorPath, HasEnvironment, tmt.utils.Common):
                     shutil.copy(source, target_file)
                     target_file.chmod(0o0755)
 
-    def prepare_for_try(self, tree: Tree) -> None:
-        """
-        Prepare the run for the try command
-        """
-        self.tree = tree
-        self._save_tree(self.tree)
-        self.load_workdir()
-        self.config.last_run = self.run_workdir
-        self.info(str(self.run_workdir), color='magenta')
-
-        # Create scripts directory and copy tmt scripts there
-        self.copy_scripts()
-
     def go(self) -> None:
         """
         Go and do test steps for selected plans
@@ -705,6 +721,21 @@ class Run(HasRunWorkdir, HasUserAnchorPath, HasEnvironment, tmt.utils.Common):
 
         # Attempt to load run data
         self.load()
+
+        # Prepare the interactive session, if requested
+        if self.opt('try_') or self.try_session is not None:
+            # The interactive menu needs to show up after the run is
+            # prepared, following the log would block it forever
+            if self.opt('try_') and self.opt('follow'):
+                raise tmt.utils.GeneralError("Options '--try' and '--follow' cannot be combined.")
+
+            if self.try_session is None:
+                from tmt.trying import TrySession
+
+                self.try_session = TrySession.for_run()
+
+            self.try_session.prepare_run(self)
+
         # Follow log instead of executing the run
         if self.opt('follow'):
             self.follow()
@@ -735,11 +766,18 @@ class Run(HasRunWorkdir, HasUserAnchorPath, HasEnvironment, tmt.utils.Common):
         assert self._cli_context_object is not None  # narrow type
         enabled_steps = self._cli_context_object.steps
         all_steps = self.opt('all') or not enabled_steps
+
+        # The interactive menu exposes all steps, regardless of the
+        # step selection which might be caused by step options given
+        # on the `tmt try` command line
+        if self.try_session is not None and self.try_session.enable_all_steps:
+            all_steps = True
+
         since = self.opt('since')
         until = self.opt('until')
         after = self.opt('after')
         before = self.opt('before')
-        skip = self.opt('skip')
+        skip = self.opt('skip') or ()
 
         if any([all_steps, since, until, after, before]):
             # Detect index of the first and last enabled step
@@ -767,6 +805,24 @@ class Run(HasRunWorkdir, HasUserAnchorPath, HasEnvironment, tmt.utils.Common):
             raise tmt.utils.GeneralError("No plans found.")
         self.verbose(f"Found {fmf.utils.listed(self.plans, 'plan')}.")
         self.save()
+
+        # Instead of executing the plans, hand them over to the
+        # interactive menu of `tmt try`
+        if self.try_session is not None:
+            from tmt.trying import Try
+
+            Try.run_menu(run=self, logger=self._logger, session=self.try_session)
+
+            # Report results and return the result-based exit code
+            # only when tests have been really executed
+            executed = any(plan.execute.status() == 'done' for plan in self.plans)
+
+            self.finish(
+                exit_code=self.try_session.exit_code and executed,
+                summary=self.try_session.exit_code and executed,
+                executed=executed,
+            )
+            return
 
         # Iterate over plans
         crashed_plans: list[tuple[Plan, Exception]] = []

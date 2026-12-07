@@ -1,0 +1,13 @@
+#!/usr/bin/expect -f
+# `tmt run --try` reports the result-based exit code
+
+set timeout 180
+set id [lindex $argv 0]
+spawn tmt run --try -i $id plans -n /plans/basic tests -n /tests/base/bad
+expect "What do we do next?"
+send -- "t\r"
+expect "What do we do next?"
+send -- "q\r"
+expect eof
+lassign [wait] pid spawnid os_error exit_code
+exit $exit_code

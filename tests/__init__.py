@@ -25,9 +25,10 @@ def reset_common() -> None:
     from tmt.base.core import Core, Story, Test, Tree
     from tmt.base.plan import Plan
     from tmt.base.run import Run
+    from tmt.trying import Try
     from tmt.utils import Common, MultiInvokableCommon
 
-    for klass in (Core, Run, Tree, Test, Plan, Story, Common, MultiInvokableCommon):
+    for klass in (Core, Run, Tree, Test, Plan, Story, Try, Common, MultiInvokableCommon):
         klass.cli_invocation = None
 
 

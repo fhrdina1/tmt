@@ -27,9 +27,9 @@ import tmt.steps.prepare.feature
 import tmt.templates
 import tmt.utils
 from tmt import Plan
-from tmt.base.run import RunData
+from tmt.container import container, simple_field
 from tmt.steps.prepare import PreparePlugin
-from tmt.utils import Command, GeneralError, MetadataError, Path
+from tmt.utils import Command, GeneralError, Path
 from tmt.utils.themes import style
 
 USER_PLAN_NAME = "/user/plan"
@@ -192,12 +192,233 @@ class Action(metaclass=ActionMeta):
         return before + highlighted_key + after + padding + self.help_text
 
 
+def select_try_plans(
+    tree: tmt.Tree,
+    run: 'tmt.base.run.Run',
+    plan_names: Optional[tuple[str, ...]],
+    logger: tmt.log.Logger,
+) -> list[Plan]:
+    """
+    Select plans for the ``tmt try`` command
+
+    Use the plans provided on the command line, or the default plans
+    from the user config, or the default plan template.
+    """
+
+    # Search for matching plans if plan names provided
+    if plan_names:
+        logger.debug("Plan names filter", fmf.utils.listed(plan_names, quote="'"))
+        plans = tree.plans(names=list(plan_names), run=run)
+        if not plans:
+            raise GeneralError(f"No plan matching '{fmf.utils.listed(plan_names)}' found.")
+        logger.debug("Matching plans found", tmt.utils.format_value(plans))
+        return plans
+
+    # Check user config for custom default plans. Search for all plans
+    # starting with the default user plan name (there might be more
+    # than just one).
+    config_tree = tmt.config.Config(logger).fmf_tree
+    if config_tree is not None:
+        plan_name = re.escape(USER_PLAN_NAME)
+        # cast: once fmf is properly annotated, cast() would not be needed.
+        # pyright isn't able to infer the type.
+        user_plans = list(cast(Iterator[fmf.Tree], config_tree.prune(names=[f"^{plan_name}"])))
+        if user_plans:
+            # Since the tree without user plans was already adjusted, we need to adjust
+            # each user plan in separation and merge them to the main tree.
+            for user_plan in user_plans:
+                user_plan.adjust(
+                    fmf.context.Context(**tree.fmf_context),
+                    case_sensitive=False,
+                    decision_callback=tmt.base.core.create_adjust_callback(logger),
+                    additional_rules=tree._additional_rules,
+                )
+                plan_dict: dict[str, Any] = {user_plan.name: user_plan.data}
+                tree.tree.update(plan_dict)
+            logger.debug("Use the default user plan config.")
+            plans = tree.plans(names=[f"^{plan_name}"], run=run)
+            logger.debug("Matching plans found", tmt.utils.format_value(plans))
+            return plans
+
+    # Use the default plan template otherwise
+    plan_name = re.escape(tmt.templates.DEFAULT_PLAN_NAME)
+    plan_dict = tmt.utils.yaml_to_dict(tmt.templates.MANAGER.render_default_plan())
+    tree.tree.update(plan_dict)
+    logger.debug("Use the default plan template.")
+    plans = tree.plans(names=[f"^{plan_name}"], run=run)
+    logger.debug("Matching plans found", tmt.utils.format_value(plans))
+    return plans
+
+
+def select_tests(
+    tree: tmt.Tree,
+    *,
+    names: Optional[list[str]] = None,
+    directory: Optional[Path] = None,
+    logger: tmt.log.Logger,
+) -> list[tmt.Test]:
+    """
+    Select tests for the ``tmt try`` command
+
+    Use the provided names, or the tests under the given directory,
+    which is the current working directory by default.
+    """
+
+    tmt.Test.cli_invocation = None  # Reset possible previous filtering
+
+    directory = directory or Path.cwd()
+
+    if names:
+        tests = tree.tests(names=names)
+        if not tests:
+            raise GeneralError(f"No test matching '{fmf.utils.listed(names)}' found.")
+        test_names = names
+
+    # Default to tests under the current working directory
+    else:
+        if not tree.root:
+            logger.debug("No fmf tree root, no tests.")
+            return []
+
+        try:
+            relative_path = directory.relative_to(tree.root)
+
+        except ValueError:
+            logger.debug(
+                f"Directory '{directory}' is outside the fmf root '{tree.root}', no tests."
+            )
+            return []
+
+        # Escape the path so that directory names containing regular
+        # expression metacharacters select the right tests. The root
+        # of the tree needs a special case, an escaped dot would match
+        # nothing.
+        if relative_path == Path('.'):
+            test_names = ['^/']
+        else:
+            test_names = [f"^/{re.escape(str(relative_path))}"]
+
+        tests = tree.tests(names=test_names)
+        if not tests:
+            logger.warning(f"No tests found under the '{relative_path}' directory.")
+
+    # Short debug info about what was found
+    logger.debug("Test name filter", fmf.utils.listed(test_names, quote="'"))
+    logger.debug("Matching tests found", tmt.utils.format_value(tests))
+
+    # Inject the test filtering options into the Test class
+    tmt.Test.store_cli_invocation(
+        context=None,
+        options={"names": [f"^{re.escape(test.name)}$" for test in tests]},
+    )
+
+    return tests
+
+
+def _tests_selected_on_cli() -> bool:
+    """
+    Check whether tests were already selected on the command line
+    """
+
+    return any(
+        tmt.Test._opt(option)
+        for option in ('names', 'filters', 'conditions', 'links', 'failed_only')
+    )
+
+
+def _attach_login(plans: list[Plan]) -> None:
+    """
+    Attach a login instance to each plan
+    """
+
+    for plan in plans:
+        plan.login = tmt.steps.Login(
+            logger=plan.provision._logger.descend(),
+            step=plan.provision,
+            order=tmt.steps.PHASE_END,
+        )
+
+
+@container
+class TrySession:
+    """
+    State needed by the interactive menu on top of ``tmt run``
+
+    Carries all the ``tmt try`` specifics which cannot be expressed
+    as regular ``tmt run`` options, and which are shared by both
+    ``tmt try`` and ``tmt run --try``.
+    """
+
+    #: Use the default plans from the user config or the template.
+    select_default_plans: bool = False
+    #: Plan names given on the ``tmt try`` command line.
+    plan_names: Optional[tuple[str, ...]] = None
+    #: Test names given on the ``tmt try`` command line.
+    test_names: Optional[tuple[str, ...]] = None
+    #: The first action to run, resolved automatically if not set.
+    initial_action: Optional['Action'] = None
+    #: Use test results to compute the exit code.
+    exit_code: bool = True
+    #: Force this verbosity level on the menu steps.
+    default_verbosity: Optional[tmt.log.VerbosityLevel] = None
+    #: Enable all steps regardless of the step selection.
+    enable_all_steps: bool = False
+    #: Try-specific prepare shortcuts.
+    epel: bool = False
+    fips: bool = False
+    install: tuple[str, ...] = ()
+    #: Images and provision methods given on the command line.
+    image_and_how: tuple[str, ...] = ()
+    #: Show the welcome message with the summary.
+    show_welcome: bool = False
+    #: Tests selected for the session, filled by :py:meth:`prepare_run`.
+    tests: list[tmt.Test] = simple_field(default_factory=list[tmt.Test])
+
+    @classmethod
+    def for_run(cls) -> 'TrySession':
+        """
+        Prepare the session for ``tmt run --try``
+
+        Unlike ``tmt try``, do not execute anything before the user
+        asks for it.
+        """
+
+        return cls(initial_action=Action.start_ask)
+
+    def prepare_run(self, run: 'tmt.base.run.Run') -> None:
+        """
+        Select plans and tests for the run
+        """
+
+        assert run.tree is not None  # narrow type
+
+        if self.select_default_plans:
+            run.select_plans(select_try_plans(run.tree, run, self.plan_names, run._logger))
+
+        if self.test_names is not None:
+            self.tests = select_tests(run.tree, names=list(self.test_names), logger=run._logger)
+
+        elif run.data is None and not _tests_selected_on_cli():
+            self.tests = select_tests(run.tree, logger=run._logger)
+
+    def resolve_initial_action(self) -> 'Action':
+        """
+        Choose the first action of the menu
+        """
+
+        if self.initial_action is not None:
+            return self.initial_action
+
+        return Action.start_test if self.tests else Action.start_ask
+
+
 class Try(tmt.utils.Common):
     def __init__(
         self,
         *,
         tree: tmt.Tree,
         logger: tmt.log.Logger,
+        default_verbosity: Optional[tmt.log.VerbosityLevel] = 3,
         **kwargs: Any,
     ) -> None:
         """
@@ -213,16 +434,20 @@ class Try(tmt.utils.Common):
         self.image_and_how = self.opt("image_and_how")
         self.cli_options = ["epel", "fips", "install"]
 
-        # Use the verbosity level 3 unless user explicitly requested
-        # a different level on the command line
-        if self.verbosity_level == 0:
-            self.verbosity_level = 3
+        # Use the default verbosity level unless user explicitly
+        # requested a different level on the command line
+        if default_verbosity is not None and self.verbosity_level == 0:
+            self.verbosity_level = default_verbosity
 
         # Use the interactive mode during test execution
-        tmt.steps.execute.Execute.store_cli_invocation(
-            context=None,
-            options={"interactive": True},
-        )
+        execute_invocation = tmt.steps.execute.Execute.cli_invocation
+        if execute_invocation is None:
+            tmt.steps.execute.Execute.store_cli_invocation(
+                context=None,
+                options={"interactive": True},
+            )
+        else:
+            execute_invocation.options["interactive"] = True
 
     def _show_exception(self, exc: Exception) -> None:
         """
@@ -235,121 +460,17 @@ class Try(tmt.utils.Common):
             include_logfiles=True,
         )
 
-    def check_tree(self) -> None:
-        """
-        Make sure there is a sane metadata tree
-        """
-
-        # Both tree and root should be defined
-        try:
-            if self.tree and self.tree.root:
-                return
-
-        # Create a dumb fmf Tree if no metadata around
-        except MetadataError:
-            self.tree.tree = fmf.Tree({"nothing": "here"})
-
     def check_tests(self, directory: Optional[Path] = None) -> None:
         """
         Check for available tests
         """
 
-        tmt.Test.cli_invocation = None  # Reset possible previous filtering
-
-        # Determine base directory for test discovery
-        directory = directory or Path.cwd()
-
-        test_names = list(self.opt("test"))
-        if test_names:
-            self.tests = self.tree.tests(names=test_names)
-            if not self.tests:
-                raise tmt.utils.GeneralError(
-                    f"No test matching '{fmf.utils.listed(test_names)}' found."
-                )
-
-        # Default to tests under the current working directory
-        else:
-            if not self.tree.root:
-                self.debug("No fmf tree root, no tests.")
-                return
-            relative_path = directory.relative_to(self.tree.root)
-            test_names = [f"^/{relative_path}"]
-            self.tests = self.tree.tests(names=test_names)
-            if not self.tests:
-                self.warn(f"No tests found under the '{relative_path}' directory.")
-
-        # Short debug info about what was found
-        self.debug("Test name filter", fmf.utils.listed(test_names, quote="'"))
-        self.debug("Matching tests found\n" + tmt.utils.format_value(self.tests))
-
-        # Inject the test filtering options into the Test class
-        options = {"names": [f"^{re.escape(test.name)}$" for test in self.tests]}
-        tmt.Test.store_cli_invocation(context=None, options=options)
-
-    def get_default_plans(self, run: tmt.base.run.Run) -> list[Plan]:
-        """
-        Get default plan from user config or the standard template
-        """
-
-        # Check user config for custom default plans. Search for all
-        # plans starting with the default user plan name (there might be
-        # more than just one).
-        config_tree = tmt.config.Config(self._logger).fmf_tree
-        if config_tree is not None:
-            plan_name = re.escape(USER_PLAN_NAME)
-            # cast: once fmf is properly annotated, cast() would not be needed.
-            # pyright isn't able to infer the type.
-            user_plans = list(cast(Iterator[fmf.Tree], config_tree.prune(names=[f"^{plan_name}"])))
-            if user_plans:
-                # Since the tree without user plans was already adjusted, we need to adjust
-                # each user plan in separation and merge them to the main tree.
-                for user_plan in user_plans:
-                    user_plan.adjust(
-                        fmf.context.Context(**self.tree.fmf_context),
-                        case_sensitive=False,
-                        decision_callback=tmt.base.core.create_adjust_callback(self._logger),
-                        additional_rules=self.tree._additional_rules,
-                    )
-                    plan_dict: dict[str, Any] = {user_plan.name: user_plan.data}
-                    self.tree.tree.update(plan_dict)
-                self.debug("Use the default user plan config.")
-                return self.tree.plans(names=[f"^{plan_name}"], run=run)
-
-        # Use the default plan template otherwise
-        plan_name = re.escape(tmt.templates.DEFAULT_PLAN_NAME)
-        plan_dict = tmt.utils.yaml_to_dict(tmt.templates.MANAGER.render_default_plan())
-        self.tree.tree.update(plan_dict)
-        self.debug("Use the default plan template.")
-        return self.tree.plans(names=[f"^{plan_name}"], run=run)
-
-    def check_plans(self, run: tmt.base.run.Run) -> None:
-        """
-        Check for plans to be used for testing
-        """
-
-        # Search for matching plans if plan names provided
-        plan_names = list(self.opt("plan"))
-        if plan_names:
-            self.debug("Plan names filter", fmf.utils.listed(plan_names, quote="'"))
-            self.plans = self.tree.plans(names=plan_names, run=run)
-            if not self.plans:
-                raise tmt.utils.GeneralError(
-                    f"No plan matching '{fmf.utils.listed(plan_names)}' found."
-                )
-
-        # Use default plans if no plan names requested
-        else:
-            self.plans = self.get_default_plans(run)
-
-        self.debug("Matching plans found\n" + tmt.utils.format_value(self.plans))
-
-        # Attach a login instance to each plan
-        for plan in self.plans:
-            plan.login = tmt.steps.Login(
-                logger=plan.provision._logger.descend(),
-                step=plan.provision,
-                order=tmt.steps.PHASE_END,
-            )
+        self.tests = select_tests(
+            self.tree,
+            names=list(self.opt("test")) or None,
+            directory=directory,
+            logger=self._logger,
+        )
 
     def welcome(self) -> None:
         """
@@ -379,23 +500,6 @@ class Try(tmt.utils.Common):
             parts += [fmf.utils.listed(image_names)]
 
         self.print(" ".join(parts) + ".")
-
-    def save(self) -> None:
-        """
-        Save list of selected plans and enabled steps
-        """
-        assert self.tree is not None  # narrow type
-        assert self._cli_context_object is not None  # narrow type
-        assert self.workdir is not None  # narrow type
-        data = RunData(
-            root=str(self.tree.root) if self.tree.root else None,
-            plans=[plan.name for plan in self.plans],
-            steps=list(self._cli_context_object.steps),
-            environment=self.environment,
-            context=self.fmf_context,
-            remove=self.opt('remove'),
-        )
-        tmt.utils.write_state(self.workdir / 'run', data.to_serialized())
 
     def choose_action(self) -> 'Action':
         """
@@ -840,32 +944,49 @@ class Try(tmt.utils.Common):
         Run the interactive session
         """
 
-        # Create run, prepare it for testing
-        run = tmt.base.run.Run(tree=self.tree, logger=self._logger, parent=self)
-        run.prepare_for_try(self.tree)
-        self._workdir = run.run_workdir
-        self.environment = run.environment
+        session = TrySession(
+            select_default_plans=True,
+            plan_names=tuple(self.opt("plan") or ()) or None,
+            test_names=tuple(self.opt("test") or ()) or None,
+            initial_action=(
+                Action.start_login
+                if self.opt("login")
+                else Action.start_ask
+                if self.opt("ask")
+                else None
+            ),
+            exit_code=False,
+            default_verbosity=self.verbosity_level,
+            enable_all_steps=True,
+            epel=bool(self.opt("epel")),
+            fips=bool(self.opt("fips")),
+            install=tuple(self.opt("install") or ()),
+            image_and_how=tuple(self.image_and_how or ()),
+            show_welcome=True,
+        )
 
-        # Check tree, plans and tests, welcome summary
-        self.check_tree()
-        self.check_plans(run=run)
-        self.check_tests()
-        self.welcome()
-        self.save()
+        # Let the run prepare the workdir, plans and steps, and open
+        # the interactive menu instead of executing the plans
+        run = tmt.base.run.Run(
+            tree=self.tree,
+            logger=self._logger,
+            parent=self,
+            cli_invocation=self._inherited_cli_invocation,
+        )
+        run.try_session = session
+        run.go()
+
+    def menu(self, action: Optional['Action'] = None) -> None:
+        """
+        Run the interactive menu, start with the given action
+        """
 
         # Set the default verbosity level, handle options
         for plan in self.plans:
             self.handle_options(plan)
             self.action_verbose(plan)
 
-        # Choose the initial action
-        action = Action.start_ask
-        if self.opt("login"):
-            action = Action.start_login
-        elif self.opt("ask"):
-            pass  # already start_ask
-        elif self.tests:
-            action = Action.start_test
+        action = action or Action.start_ask
 
         # Loop over the actions
         try:
@@ -889,3 +1010,59 @@ class Try(tmt.utils.Common):
         except KeyboardInterrupt:
             for plan in self.plans:
                 self.action_quit(plan)
+
+    @classmethod
+    def run_menu(
+        cls,
+        *,
+        run: 'tmt.base.run.Run',
+        logger: tmt.log.Logger,
+        session: Optional[TrySession] = None,
+    ) -> None:
+        """
+        Open the interactive menu for an already prepared run
+
+        Used by ``tmt run --try`` and ``tmt try``: plans, workdir and
+        step options have been already prepared by the run, only the
+        menu is started.
+        """
+
+        if session is None:
+            session = TrySession.for_run()
+
+        import tmt.cli
+
+        attempt = cls(
+            tree=cast(tmt.Tree, run.tree),
+            logger=logger,
+            parent=run,
+            default_verbosity=(
+                session.default_verbosity
+                if session.default_verbosity is not None
+                else run.verbosity_level
+            ),
+            cli_invocation=tmt.cli.CliInvocation.from_options(
+                {
+                    'test': list(session.test_names or []),
+                    'plan': [],
+                    'login': session.initial_action is Action.start_login,
+                    'ask': session.initial_action is Action.start_ask,
+                    'epel': session.epel,
+                    'fips': session.fips,
+                    'install': list(session.install),
+                    'image_and_how': session.image_and_how,
+                }
+            ),
+        )
+
+        attempt._workdir = run.run_workdir
+        attempt.plans = list(run.plans)
+        attempt.tests = list(session.tests)
+        attempt.image_and_how = session.image_and_how
+
+        _attach_login(attempt.plans)
+
+        if session.show_welcome:
+            attempt.welcome()
+
+        attempt.menu(session.resolve_initial_action())

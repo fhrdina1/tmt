@@ -60,7 +60,6 @@ link:
     story:
         As a user I want to quickly experiment with a freshly
         provisioned guest.
-
     description: |
         Sometimes it's handy to be able to quickly spawn a new
         clean guest and start experimenting in the sand box. Run
@@ -90,6 +89,43 @@ link:
         tmt try --ask
         tmt try -a
 
+/run-try:
+    story:
+        As a user I want to use the interactive menu on top of a
+        regular test run.
+
+    description: |
+        The interactive menu known from the ``tmt try`` command is
+        available for ``tmt run`` as well. With the ``--try`` option
+        the run is prepared in the usual way, and the menu is opened
+        instead of executing the plans.
+
+        The ``tmt try`` command is implemented as a thin wrapper on
+        top of this functionality, sharing the same preparation and
+        menu implementation.
+
+        .. note::
+
+            The ``--try`` option cannot be combined with ``--follow``.
+            The overall results and the result-based exit code are
+            reported only when tests have been really executed.
+
+        .. versionadded:: 1.81
+
+    example:
+      - |
+        # Prepare the selected plan and open the interactive menu
+        tmt run --try plans --name /plans/basic
+
+      - |
+        # Remove the workdir when the session is finished
+        tmt run --try --rm plans --name /plans/basic
+
+    link:
+      - implemented-by: /tmt/base/run.py
+      - implemented-by: /tmt/trying.py
+      - verified-by: /tests/try
+
 /config:
     story:
         As a tester I usually run tests using my preferred
@@ -101,6 +137,10 @@ link:
         using the ``tmt try`` command and store it under the
         config directory ``~/.config/tmt``. All plans starting
         with ``/user/plan`` will be used for experimenting.
+
+        Note that the ``tmt run --try`` command does not use the
+        user plan, it follows the standard ``tmt run`` plan
+        selection instead.
 
         Note that the config directory is a tmt :ref:`Tree<tree>`
         so don't forget to initialize it. You can copy & paste the
